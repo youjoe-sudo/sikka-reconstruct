@@ -1,0 +1,60 @@
+name: auto
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+env:
+  SUPABASE_URL: https://afnorgvrswwdlekntsik.supabase.co
+  SUPABASE_KEY: sb_publishable_o3rRhvqUtdpMaG00EK06Yg_ZgiVFS4W
+  BUCKET: sikka-sessions
+
+jobs:
+  pickup:
+    runs-on: ubuntu-latest
+    outputs:
+      sessions: ${{ steps.find.outputs.sessions }}
+    steps:
+      - id: find
+        name: Sessions waiting for a model
+        run: |
+          python3 - <<'PY' > pending.json
+          import json, os, urllib.request
+          url = os.environ['SUPABASE_URL'].rstrip('/')
+          key = os.environ['SUPABASE_KEY']
+          bucket = os.environ['BUCKET']
+
+          def names(prefix):
+              body = json.dumps({"prefix": prefix, "limit": 200, "offset": 0}).encode()
+              req = urllib.request.Request(
+                  f"{url}/storage/v1/object/list/{bucket}",
+                  data=body,
+                  headers={"apikey": key, "Authorization": "Bearer " + key,
+                           "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return [o["name"].rstrip('/') for o in json.load(r)]
+
+          pending = []
+          for s in names(""):
+              if not s:
+                  continue
+              inner = names(s)
+              if "manifest.json" in inner and "recon" not in inner:
+                  pending.append(s)
+          print(json.dumps(pending[:3]))
+          PY
+          cat pending.json
+          echo "sessions=$(cat pending.json)" >> $GITHUB_OUTPUT
+
+  reconstruct:
+    needs: pickup
+    if: needs.pickup.outputs.sessions != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        session: ${{ fromJSON(needs.pickup.outputs.sessions) }}
+    uses: ./.github/workflows/reconstruct.yml
+    with:
+      session_id: ${{ matrix.session }}
