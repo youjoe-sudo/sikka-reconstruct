@@ -1,0 +1,14 @@
+name: kick
+
+# التطبيق بينادي على GitHub هنا بعد ما يرفع صور جلسة.
+# السبب: جدول auto.yml الزمني مش مضمون يشتغل في وقته،
+# فالطريق ده بيمشي على طول أول ما الصور توصل.
+on:
+  repository_dispatch:
+    types: [sikka-session]
+
+jobs:
+  recon:
+    uses: ./.github/workflows/reconstruct.yml
+    with:
+      session_id: ${{ github.event.client_payload.session_id }}
