@@ -1,0 +1,201 @@
+name: reconstruct
+
+on:
+  workflow_call:
+    inputs:
+      session_id:
+        type: string
+        required: false
+        default: ''
+      max_images:
+        type: string
+        required: false
+        default: '24'
+      max_size:
+        type: string
+        required: false
+        default: '1400'
+      dense:
+        type: boolean
+        required: false
+        default: false
+      dense_engine:
+        type: string
+        required: false
+        default: 'colmap'
+
+env:
+  # The bucket is private. Frames are fetched through the `sign` Edge Function, which
+  # holds the service key inside Supabase and returns short-lived signed URLs.
+  SUPABASE_URL: https://afnorgvrswwdlekntsik.supabase.co
+  SUPABASE_KEY: sb_publishable_o3rRhvqUtdpMaG00EK06Yg_ZgiVFS4W
+  BUCKET: sikka-sessions
+  SESSION_ID: ${{ inputs.session_id }}
+jobs:
+  reconstruct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine and disk
+        run: |
+          nproc; free -g; df -h /
+
+      - name: Install helpers and the COLMAP image
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick unzip
+          # Ubuntu's colmap package is missing a runtime library (libposelib), so the
+          # official image is used instead of apt.
+          docker pull colmap/colmap:latest
+          docker run --rm colmap/colmap:latest colmap -h | head -3
+
+      - name: Frames from Supabase
+        if: env.SESSION_ID != ''
+        run: python3 tools/fetch_frames.py "$SESSION_ID" images
+
+      - name: Frames from the public sample set
+        if: env.SESSION_ID == ''
+        run: |
+          curl -fsSL -o sample.zip https://github.com/colmap/colmap/releases/download/3.11.1/south-building.zip
+          unzip -q sample.zip -d sample
+          mkdir -p images
+          find sample -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \) -print0 | sort -z | head -z -n 120 | xargs -0 -I{} cp "{}" images/
+          ls images | wc -l
+
+      - name: Cap and downscale
+        env:
+          MAX_IMAGES: ${{ inputs.max_images || '24' }}
+          MAX_SIZE: ${{ inputs.max_size || '1400' }}
+        run: |
+          python3 tools/prepare.py images prepared "${MAX_IMAGES}" "${MAX_SIZE}"
+          echo "frames: $(ls prepared | wc -l)"
+          du -sh prepared
+          df -h /
+
+      - name: Sparse reconstruction
+        env:
+          MAX_SIZE: ${{ inputs.max_size || '1400' }}
+        run: |
+          set -o pipefail
+          mkdir -p out
+          echo '::group::feature_extractor'
+          time docker run --rm -v "$PWD":/work -w /work colmap/colmap:latest colmap feature_extractor --database_path out/db.db --image_path prepared \
+            --ImageReader.single_camera 1 --FeatureExtraction.use_gpu 0 \
+            --FeatureExtraction.max_image_size "${MAX_SIZE}"
+          echo '::endgroup::'
+          echo '::group::exhaustive_matcher'
+          time docker run --rm -v "$PWD":/work -w /work colmap/colmap:latest colmap exhaustive_matcher --database_path out/db.db --FeatureMatching.use_gpu 0
+          echo '::endgroup::'
+          echo '::group::mapper'
+          mkdir -p out/sparse
+          time docker run --rm -v "$PWD":/work -w /work colmap/colmap:latest colmap mapper --database_path out/db.db --image_path prepared --output_path out/sparse
+          echo '::endgroup::'
+          ls -la out/sparse
+
+      - name: Model summary
+        run: |
+          if [ -d out/sparse/0 ]; then
+            docker run --rm -v "$PWD":/work -w /work colmap/colmap:latest colmap model_analyzer --path out/sparse/0 || true
+          else
+            echo "::warning::no sparse model was produced"
+          fi
+
+      - name: Files for the phone viewer
+        run: |
+          if [ -d out/sparse/0 ]; then
+            python3 tools/to_viewer.py out/sparse/0 out/viewer
+          else
+            echo "::warning::no sparse model, nothing for the viewer"
+          fi
+
+      - name: Street strip from the photos (the fast stand-in)
+        if: hashFiles('out/sparse/0/cameras.bin') != ''
+        run: |
+          python3 -m pip install --quiet trimesh pillow numpy
+          python3 tools/to_ribbon.py out/sparse/0 out/viewer
+          python3 tools/to_strip.py out/sparse/0 prepared out/viewer 2> out/viewer/strip-error.txt || echo '::warning::strip failed'
+          head -30 out/viewer/strip-error.txt || true
+          ls -la out/viewer
+          du -sh out/viewer
+
+      - name: Is a detailed model already there?
+        id: detailed
+        if: inputs.dense
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}'             -H "apikey: $SUPABASE_KEY" -H "authorization: Bearer $SUPABASE_KEY"             "$SUPABASE_URL/storage/v1/object/$BUCKET/$SESSION_ID/recon/mesh/mesh.json")
+          echo "existing detailed model: $code"
+          if [ "$code" = "200" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Dense with OpenMVS
+        if: inputs.dense && inputs.dense_engine == 'openmvs' && steps.detailed.outputs.skip == 'false' && hashFiles('out/sparse/0/cameras.bin') != ''
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          mkdir -p out/mvs
+          {
+            echo "== pull"
+            time docker pull openmvs/openmvs-ubuntu:latest
+            echo "== binaries"
+            docker run --rm --entrypoint bash openmvs/openmvs-ubuntu:latest -lc 'which InterfaceCOLMAP DensifyPointCloud ReconstructMesh TextureMesh || ls /usr/local/bin | head -30'
+            echo "== interface_colmap"
+            time docker run --rm -v "$PWD":/work -w /work --entrypoint bash openmvs/openmvs-ubuntu:latest -lc \
+              'InterfaceCOLMAP -i /work/out/sparse/0 -o /work/out/mvs/scene.mvs --image-folder /work/prepared'
+            echo "== densify"
+            time docker run --rm -v "$PWD":/work -w /work --entrypoint bash openmvs/openmvs-ubuntu:latest -lc \
+              'DensifyPointCloud /work/out/mvs/scene.mvs --resolution-level 1'
+            echo "== reconstruct_mesh"
+            time docker run --rm -v "$PWD":/work -w /work --entrypoint bash openmvs/openmvs-ubuntu:latest -lc \
+              'ReconstructMesh /work/out/mvs/scene_dense.mvs'
+            echo "== texture"
+            time docker run --rm -v "$PWD":/work -w /work --entrypoint bash openmvs/openmvs-ubuntu:latest -lc \
+              'TextureMesh /work/out/mvs/scene_dense_mesh.mvs'
+            ls -la out/mvs
+          } 2>&1 | tee out/mvs/openmvs.log
+          df -h /
+
+      - name: Dense cloud and mesh
+        if: inputs.dense && inputs.dense_engine != 'openmvs' && steps.detailed.outputs.skip == 'false' && hashFiles('out/sparse/0/cameras.bin') != ''
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          mkdir -p out/dense
+          echo '::group::undistort'
+          time docker run --rm -v "$PWD":/work -w /work colmap/colmap:latest colmap image_undistorter --image_path prepared --input_path out/sparse/0 --output_path out/dense --output_type COLMAP
+          echo '::endgroup::'
+          echo '::group::patch_match_stereo'
+          time docker run --rm -v "$PWD":/work -w /work colmap/colmap:latest colmap patch_match_stereo --workspace_path out/dense --workspace_format COLMAP --PatchMatchStereo.geom_consistency true --PatchMatchStereo.max_image_size 1000
+          echo '::endgroup::'
+          echo '::group::stereo_fusion'
+          time docker run --rm -v "$PWD":/work -w /work colmap/colmap:latest colmap stereo_fusion --workspace_path out/dense --workspace_format COLMAP --input_type geometric --output_path out/dense/fused.ply
+          echo '::endgroup::'
+          du -sh out/dense; df -h /
+          if [ -f out/dense/fused.ply ]; then
+            echo '::group::poisson_mesher'
+            time docker run --rm -v "$PWD":/work -w /work colmap/colmap:latest colmap poisson_mesher --input_path out/dense/fused.ply --output_path out/dense/mesh.ply
+            echo '::endgroup::'
+            du -sh out/dense/mesh.ply || true
+          else
+            echo '::warning::no fused cloud, skipping the mesh'
+          fi
+
+      - name: Cut the mesh into pieces a phone can draw
+        if: inputs.dense && hashFiles('out/dense/mesh.ply') != ''
+        continue-on-error: true
+        run: |
+          python3 -m pip install --quiet trimesh fast-simplification numpy
+          du -sh out/dense/mesh.ply
+          time python3 tools/make_mesh.py out/dense/mesh.ply out/mesh
+          du -sh out/mesh; df -h /
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recon-${{ inputs.session_id || 'sample' }}
+          path: out
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Send results back to Supabase
+        if: env.SESSION_ID != ''
+        run: python3 tools/upload_results.py "$SESSION_ID" out
